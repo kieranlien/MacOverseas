@@ -2565,10 +2565,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             body.place(
                 LaunchActionButton(L("让 AI 帮我配好直连规则", ja: "AI に直結ルールを設定してもらう", en: "Let AI Add Direct Rule"), symbol: "sparkles") { [weak self] _ in
+                    let clientNote = state.snapshot.detectedProxyAppName.map {
+                        L("（当前检测到的代理工具：\($0)）", ja: "（検出済みプロキシ：\($0)）", en: " (Detected proxy client: \($0))")
+                    } ?? ""
                     let prompt = L(
-                        "只检查下方 Apple CDN 直连规则。先展示差异，经我确认并备份后再修改，保留其他分流和进程规则。",
-                        ja: "下記の Apple CDN 直結ルールのみ確認してください。差分を示し、承認とバックアップ後に変更し、他の振り分けとプロセスルールは維持してください。",
-                        en: "Check only the Apple CDN direct rule below. Show the diff, get my approval and back up before editing. Preserve other routing and process rules."
+                        "只检查下方 Apple CDN 直连规则\(clientNote)。先展示差异，经我确认并备份后再修改，保留其他分流和进程规则。",
+                        ja: "下記の Apple CDN 直結ルールのみ確認してください\(clientNote)。差分を示し、承認とバックアップ後に変更し、他の振り分けとプロセスルールは維持してください。",
+                        en: "Check only the Apple CDN direct rule below\(clientNote). Show the diff, get my approval and back up before editing, and preserve all other routing and process rules."
                     ) + "\n\n" + state.appleCDNDirectRuleSnippet
                     self?.presentAIHandoffCopiedModal(
                         title: L("CDN 直连指令已复制", ja: "CDN 直結の指示をコピーしました", en: "CDN Instructions Copied"),
@@ -2967,19 +2970,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let state else { return }
         let body = presentPopover(width: 568, height: 344)
         body.addText(L("代理规则", ja: "プロキシルール", en: "Proxy Rules"), 18, 14, 196, 24, size: 15.5, weight: .semibold, alignment: .left)
-        let summary = body.addText("", 216, 17, 296, 20, size: 12, secondary: true, alignment: .right)
+        let summary = body.addText("", 220, 17, 294, 20, size: 12, secondary: true, alignment: .right)
 
         let pending = state.pendingProxyScenarios
         let features = ScenarioID.launchpadTiles.filter(\.needsProxyRules)
-        let scopes = [pending] + features.map { [$0] } + [features]
+        var scopes: [[ScenarioID]] = []
         let scope = body.place(ClosurePopUpButton(frame: .zero, pullsDown: false), 16, 45, 262, 26)
         scope.setAccessibilityLabel(L("功能", ja: "機能", en: "Feature"))
-        scope.addItem(withTitle: L("当前代理待办", ja: "未完了のプロキシ設定", en: "Pending Proxy Steps"))
+        if !pending.isEmpty {
+            scopes.append(pending)
+            scope.addItem(withTitle: L("当前代理待办", ja: "未完了のプロキシ設定", en: "Pending Proxy Steps"))
+        }
+        scopes.append(contentsOf: features.map { [$0] })
         scope.addItems(withTitles: features.map(\.tileCaption))
+        scopes.append(features)
         scope.addItem(withTitle: L("全部规则", ja: "すべてのルール", en: "All Rules"))
-        scope.autoenablesItems = false
-        scope.item(at: 0)?.isEnabled = !pending.isEmpty
-        scope.selectItem(at: 0)
+        let defaultScopeIndex: Int = {
+            if !pending.isEmpty { return 0 }
+            if !state.snapshot.isAppleSilicon,
+               let firstIntelIdx = features.firstIndex(where: { $0 != .appleIntelligence && $0 != .chatgptExtension }) {
+                return firstIntelIdx
+            }
+            return 0
+        }()
+        scope.selectItem(at: defaultScopeIndex)
 
         let clients = ProxyClientKind.allCases
         let format = body.place(ClosurePopUpButton(frame: .zero, pullsDown: false), 288, 45, 264, 26)
@@ -2989,13 +3003,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let scroll = body.place(NSScrollView(), 16, 81, 536, 203)
         let code = makeDocumentTextView(in: scroll)
-        let empty = body.addText(
-            L("暂无代理待办，请在上方选择要查看的功能。", ja: "未完了の設定はありません。上で機能を選んでください。", en: "No proxy steps pending. Choose a feature above to see its rules."),
-            20, 165, 528, 42, size: 13, secondary: true
-        )
         let hint = body.addText(
-            L("请将 PROXY 换成自己的策略组名，保留 DIRECT。", ja: "PROXY は実際のグループ名に変更し、DIRECT は維持します。", en: "Replace PROXY with your group name. Keep DIRECT."),
-            18, 305, 376, 20, size: 12, secondary: true, alignment: .left
+            L("请把 PROXY 换成你的海外策略组名，保留 DIRECT。", ja: "PROXY は実際の海外グループ名に変更し、DIRECT は維持。", en: "Replace PROXY with your group name; keep DIRECT."),
+            18, 305, 368, 20, size: 12, secondary: true, alignment: .left
         )
         let copyTitle = L("仅复制规则", ja: "ルールのみコピー", en: "Copy Rules Only")
         let copy = body.place(LaunchActionButton(copyTitle, symbol: "doc.on.doc", primary: true) { [weak self] sender in
@@ -3005,22 +3015,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let update: (Int) -> Void = { [weak scope, weak format] _ in
             guard let scope, let format else { return }
-            let client = clients[format.indexOfSelectedItem]
-            let selected = scopes[scope.indexOfSelectedItem]
+            let clientIdx = format.indexOfSelectedItem
+            let scopeIdx = scope.indexOfSelectedItem
+            guard clients.indices.contains(clientIdx), scopes.indices.contains(scopeIdx) else { return }
+            let client = clients[clientIdx]
+            let selected = scopes[scopeIdx]
             let preview = ProxyRuleGenerator.preview(client: client, scenarios: selected)
             let isEmpty = preview.text.isEmpty
             code.string = preview.text
             code.scrollRangeToVisible(NSRange(location: 0, length: 0))
             scroll.isHidden = isEmpty
-            empty.isHidden = !isEmpty
             hint.isHidden = isEmpty
             format.toolTip = client.whereToUseHint
             scope.toolTip = selected.map(\.tileCaption).joined(separator: " · ")
-            summary.stringValue = isEmpty ? "" : L(
-                "\(preview.domainCount) 条域名 · \(preview.processCount) 条进程",
-                ja: "ドメイン \(preview.domainCount) 件 · プロセス \(preview.processCount) 件",
-                en: "Domains \(preview.domainCount) · Processes \(preview.processCount)"
-            )
+            if isEmpty {
+                summary.stringValue = ""
+            } else if preview.processCount > 0 {
+                summary.stringValue = L(
+                    "\(preview.domainCount) 条规则 · \(preview.processCount) 条进程",
+                    ja: "ルール \(preview.domainCount) 件 · プロセス \(preview.processCount) 件",
+                    en: "\(preview.domainCount) rules · \(preview.processCount) processes"
+                )
+            } else {
+                summary.stringValue = L(
+                    "\(preview.domainCount) 条规则",
+                    ja: "ルール \(preview.domainCount) 件",
+                    en: "\(preview.domainCount) rules"
+                )
+            }
             copy.isEnabled = !isEmpty
             copy.title = copyTitle
         }

@@ -537,7 +537,8 @@ import QuartzCore
         precondition(app.overlay == nil && findButton("交给 AI 全搞定", inside: rootView)!.isHidden)
         precondition(recoveryBtn.frame.maxX == 672, "recovery button aligns flush to right margin when batch AI is hidden")
 
-        // #21: a ready Mac can still browse a single feature, never an implicit full export.
+        // #21: a ready Mac defaults straight to the first relevant feature (never a disabled item or implicit full export).
+        let proxyFeatures = ScenarioID.launchpadTiles.filter(\.needsProxyRules)
         precondition(LaunchpadState(snapshot: readySnap, manualConfirmed: []).pendingProxyScenarios.isEmpty)
         let pccOnly = makeSnapshot(region: overseas, probes: makeProbes(pccRelay: .timeout))
         precondition(LaunchpadState(snapshot: pccOnly, manualConfirmed: ["gpt.step2"]).pendingProxyScenarios == [.appleIntelligence])
@@ -548,14 +549,17 @@ import QuartzCore
         let format = pickers.first { $0.itemTitles.contains(ProxyClientKind.clashYAML.shortName) }!
         let code = collectSubviews(of: NSTextView.self, inside: ruleBody).first!
         let copyRules = findButton("仅复制规则", inside: ruleBody)!
-        precondition(!scope.item(at: 0)!.isEnabled && code.string.isEmpty && !copyRules.isEnabled)
-        precondition(scope.itemTitles.count == ScenarioID.launchpadTiles.count + 2)
+        precondition(!scope.itemTitles.contains("当前代理待办"), "no disabled Pending Proxy Steps item when pending is empty")
+        precondition(scope.itemTitles.count == proxyFeatures.count + 1)
+        precondition(scope.titleOfSelectedItem == ScenarioID.appleIntelligence.tileCaption)
+        precondition(code.string == ProxyRuleGenerator.generate(client: .clashYAML, scenarios: [.appleIntelligence]) && copyRules.isEnabled)
+        precondition(!code.string.contains("使用说明："), "copied/previewed rules must never contain plain-text instructions")
         func chooseRuleOption(_ picker: NSPopUpButton, _ title: String) {
             picker.selectItem(withTitle: title)
             precondition(picker.titleOfSelectedItem == title)
             precondition(picker.sendAction(picker.action, to: picker.target))
         }
-        for feature in ScenarioID.launchpadTiles {
+        for feature in proxyFeatures {
             chooseRuleOption(scope, feature.tileCaption)
             for client in ProxyClientKind.allCases {
                 chooseRuleOption(format, client.shortName)
@@ -569,11 +573,53 @@ import QuartzCore
         chooseRuleOption(scope, "全部规则")
         precondition(code.string == ProxyRuleGenerator.generate(client: .routerTransparent, scenarios: ScenarioID.allCases))
         click("关闭")
+        // Pending proxy steps -> item 0 is "当前代理待办" and selected by default
         app.apply(snapshot: pccOnly, confirmed: ["gpt.step2"])
         app.showProxyRules()
-        let pendingText = collectSubviews(of: NSTextView.self, inside: app.overlay!.body).first!.string
+        let pendingBody = app.overlay!.body
+        let pendingScope = collectSubviews(of: NSPopUpButton.self, inside: pendingBody).first { $0.itemTitles.contains("全部规则") }!
+        precondition(pendingScope.itemTitles.count == proxyFeatures.count + 2 && pendingScope.titleOfSelectedItem == "当前代理待办")
+        let pendingText = collectSubviews(of: NSTextView.self, inside: pendingBody).first!.string
         precondition(pendingText == ProxyRuleGenerator.generate(client: .clashYAML, scenarios: [.appleIntelligence]))
         click("关闭")
+        // Intel Mac with no pending proxy steps defaults directly to Apple News (first Intel-supported feature)
+        let intelReadySnap = SystemEnvironmentSnapshot(
+            hardwareModel: "MacBookPro16,1", architecture: "Intel (x86_64)", isAppleSilicon: false,
+            osVersionString: "Version 15.6", regionClass: overseas,
+            sip: SIPStatusInfo(rawSummary: "Enabled", isEnabled: true, isCustom: false, kextSigningDisabled: false),
+            hasRegionSpoofKext: false, amfiBypassDetected: false, macGPS: nil,
+            detectedProxyClient: .clashYAML, detectedProxyAppName: "Clash Verge", detectedProxyAppPath: nil,
+            primaryLanguage: "zh-Hans-CN", localeIdentifier: "zh-Hans_US", systemRegionCode: "US",
+            countrydPresent: true, countrydLocked: true, countrydCombined: ["US"], countrydWiFi: ["US"], countrydGeoIP: ["US"],
+            geoServicesCountryCode: "US", tileGroupStatus: .international,
+            eligibility: readySnap.eligibility, probes: makeProbes()
+        )
+        app.apply(snapshot: intelReadySnap, confirmed: [])
+        app.showProxyRules()
+        let intelScope = collectSubviews(of: NSPopUpButton.self, inside: app.overlay!.body).first { $0.itemTitles.contains("全部规则") }!
+        precondition(intelScope.titleOfSelectedItem == ScenarioID.appleNews.tileCaption, "Intel Mac should default to Apple News instead of unsupported Apple Intelligence")
+        click("关闭")
+        // Trilingual (zh-Hans / ja / en) zero-truncation check for showProxyRules()
+        app.apply(snapshot: pccOnly, confirmed: ["gpt.step2"])
+        for lang in [AppLanguage.zhHans, .ja, .en] {
+            AppLanguageManager.withLanguage(lang) {
+                app.showProxyRules()
+                let modalBody = app.overlay!.body
+                let copyBtn = collectSubviews(of: LaunchActionButton.self, inside: modalBody).first { $0.frame.minY > 280 }!
+                let btnFont = copyBtn.font ?? NSFont.systemFont(ofSize: 13, weight: .medium)
+                let btnTextW = ceil((copyBtn.title as NSString).size(withAttributes: [.font: btnFont]).width)
+                let btnAvailW = copyBtn.bounds.width - 20 - (copyBtn.image?.size.width ?? 0) - 5
+                precondition(btnTextW <= btnAvailW + 1, "\(lang.rawValue) showProxyRules copy button truncated: '\(copyBtn.title)' \(btnTextW)px > \(btnAvailW)px")
+                for tf in modalBody.subviews.compactMap({ $0 as? NSTextField }) where !tf.isHidden && !tf.stringValue.isEmpty {
+                    let neededW = ceil((tf.stringValue as NSString).size(withAttributes: [.font: tf.font!]).width)
+                    precondition(neededW <= tf.frame.width + 2, "\(lang.rawValue) showProxyRules label truncated: '\(tf.stringValue)' \(neededW)px > \(tf.frame.width)px")
+                    if tf.frame.minY > 280 {
+                        precondition(tf.frame.maxX + 8 <= copyBtn.frame.minX, "\(lang.rawValue) showProxyRules hint overlaps copy button")
+                    }
+                }
+                click(L("关闭", ja: "閉じる", en: "Close"))
+            }
+        }
         app.apply(snapshot: readySnap, confirmed: ["gpt.step2"])
 
         // Verify macOS 27.3 overseas RoW Mac marks QwenBridge tile as 外区无需 and allows optional inspect
@@ -679,6 +725,7 @@ import QuartzCore
         click("让 AI 帮我配好直连规则")
         let cdnPrompt = board.string(forType: .string)!
         precondition(cdnPrompt.contains("DOMAIN-SUFFIX,cdn-apple.com,DIRECT"))
+        precondition(cdnPrompt.contains("Clash Verge"), "CDN AI handoff should mention detected proxy client")
         precondition(!cdnPrompt.contains("PROCESS-NAME,") && !cdnPrompt.contains("ls.apple.com"))
         click("关闭")
         app.apply(snapshot: readySnap, confirmed: ["gpt.step2"])
